@@ -134,3 +134,31 @@ Schritt 7 garantiert, dass von zwei parallelen Calls auf derselben Version genau
 - `routingReason`: `Emergency`, `ThresholdExceeded`, `AlwaysExpertDamageType`, `RequiredDocumentsPresent`, `DocumentsMissing`, `DocumentsCompleted`
 - Audit-Trigger: `Created`, `DocumentsAdded`, `Start`, `Complete`, `Cancel`
 - Error-Codes: `validation_failed`, `unauthorized`, `not_found`, `idempotency_conflict`, `invalid_transition`, `precondition_required`, `precondition_failed`, `invalid_cursor`
+
+## ADR-009: Reiches Domänenmodell
+
+**Entscheidung:** `AssessmentRequest` hat Properties mit `private set` und ändert sich nur über eigene Methoden (`Create`, `AddDocuments`, `Apply`). Jede Methode prüft die Lifecycle-Regel, setzt Status, Route, `Version` und `UpdatedAtUtc` und gibt eine `StateChange` zurück.
+
+- Lifecycle-Regeln stehen an einer Stelle und sind ohne Datenbank testbar.
+- `Version++` kann kein Handler vergessen; der ETag-Schutz hängt nicht an Disziplin.
+- Handler beschreiben nur den Ablauf: laden, prüfen, ändern, speichern.
+
+**Verworfen:** Anämisches Modell mit öffentlichen Settern und Logik in den Handlern: Regeln verteilt und doppelt, vergessene Versionserhöhung bleibt unbemerkt.
+
+## ADR-010: Routing als if-Kette
+
+**Entscheidung:** `RoutingEngine.Decide` prüft die fünf Regeln als if-Kette in der vorgegebenen Reihenfolge; die erste passende gewinnt.
+
+- Bei fünf einzeiligen Regeln ist die Reihenfolge auf einen Blick lesbar; eine neue Regel ist eine Zeile plus Test.
+- Tests laufen über `Decide` mit allen Fällen.
+
+**Verworfen:** Eine Klasse pro Regel (`IRoutingRule`): mehr Struktur als Inhalt. Sinnvoll erst, wenn Regeln eigene Abhängigkeiten, Konfiguration oder pro Corporation unterschiedliche Reihenfolgen bekommen.
+
+## ADR-011: ChangeRecorder für Audit und Outbox
+
+**Entscheidung:** Handler rufen nach jeder Änderung explizit `ChangeRecorder.Record(request, change, now)` auf. Er legt den `AuditEntry` an und, bei Anlage oder Statuswechsel, das `OutboxEvent` (Status `NotApplicable` ohne Webhook-URL). Gespeichert wird beides im selben `SaveChangesAsync` wie die Änderung.
+
+- Im Request-Durchlauf sichtbar: man sieht im Handler, woher Audit und Event kommen.
+- Ein vergessener Aufruf wird durch Integrationstests aufgedeckt, die für jeden ändernden Endpunkt den Audit-Eintrag prüfen.
+
+**Verworfen:** Automatische Erzeugung in einem überschriebenen `SaveChangesAsync` aus gesammelten Änderungen: nicht vergessbar, aber unsichtbar im Ablauf und schwerer zu erklären.

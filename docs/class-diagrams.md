@@ -223,18 +223,9 @@ classDiagram
     }
 
     class RoutingEngine {
-        -IReadOnlyList~IRoutingRule~ rules
-        +Decide(submission, policy) RoutingDecision
+        <<static>>
+        +Decide(submission, policy)$ RoutingDecision
     }
-    class IRoutingRule {
-        <<interface>>
-        +TryDecide(submission, policy) RoutingDecision?
-    }
-    class EmergencyRule
-    class ThresholdRule
-    class AlwaysExpertDamageTypeRule
-    class RequiredDocumentsRule
-    class ManualReviewFallbackRule
     class RoutingDecision {
         <<value object>>
         +Route Route
@@ -276,22 +267,16 @@ classDiagram
 
     CorporationSettings "1" *-- "*" CountrySettings
     CorporationSettings ..> RoutingPolicy : erzeugt
-    RoutingEngine o-- "5, geordnet" IRoutingRule
-    IRoutingRule <|.. EmergencyRule : 1
-    IRoutingRule <|.. ThresholdRule : 2
-    IRoutingRule <|.. AlwaysExpertDamageTypeRule : 3
-    IRoutingRule <|.. RequiredDocumentsRule : 4
-    IRoutingRule <|.. ManualReviewFallbackRule : 5
     RoutingEngine ..> RoutingDecision
-    RequiredDocumentsRule ..> DocumentRequirements
-    ManualReviewFallbackRule ..> DocumentRequirements
+    RoutingEngine ..> RoutingPolicy
+    RoutingEngine ..> DocumentRequirements
     IntakeRequestValidator ..> CorporationSettings
     IntakeRequestValidator ..> ValidationResult~T~
     ValidationResult~T~ *-- FieldError
 ```
 
-Die Reihenfolge der Regeln ist die Reihenfolge in der Liste; die erste Regel mit Ergebnis gewinnt.
-Eine neue Regel im Interview ist eine neue Klasse plus ein Eintrag an der richtigen Stelle.
+`RoutingEngine.Decide` prüft die fünf Regeln als if-Kette in der vorgegebenen Reihenfolge; die erste
+passende gewinnt (ADR-010). Eine neue Regel ist eine neue Zeile an der richtigen Stelle plus Test.
 
 ## 3. Infrastruktur und Features
 
