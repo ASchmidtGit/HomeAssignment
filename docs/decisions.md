@@ -134,6 +134,7 @@ Schritt 7 garantiert, dass von zwei parallelen Calls auf derselben Version genau
 - `routingReason`: `Emergency`, `ThresholdExceeded`, `AlwaysExpertDamageType`, `RequiredDocumentsPresent`, `DocumentsMissing`, `DocumentsCompleted`
 - Audit-Trigger: `Created`, `DocumentsAdded`, `Start`, `Complete`, `Cancel`
 - Error-Codes: `validation_failed`, `unauthorized`, `not_found`, `idempotency_conflict`, `invalid_transition`, `precondition_required`, `precondition_failed`, `invalid_cursor`
+- Feld-Codes (Auswahl, in `errors[].code`): `required`, `invalid_type`, `invalid_value`, `too_long`, `currency_mismatch`, `country_not_configured`, `amount_not_positive`, `too_many_decimals`, `date_in_future`, `date_too_old`, `too_many_documents`, `documents_empty`
 
 ## ADR-009: Reiches Domänenmodell
 
@@ -162,3 +163,18 @@ Schritt 7 garantiert, dass von zwei parallelen Calls auf derselben Version genau
 - Ein vergessener Aufruf wird durch Integrationstests aufgedeckt, die für jeden ändernden Endpunkt den Audit-Eintrag prüfen.
 
 **Verworfen:** Automatische Erzeugung in einem überschriebenen `SaveChangesAsync` aus gesammelten Änderungen: nicht vergessbar, aber unsichtbar im Ablauf und schwerer zu erklären.
+
+## ADR-012: Dokumente nachreichen und fehlende Dokumente
+
+**Entscheidung 1:** `POST /api/assessment-requests/{id}/documents` mit leerer Liste (`{ "documents": [] }`) wird mit 400 abgelehnt, Feld-Code `documents_empty`. Die Aufgabe lässt den Fall offen; ein Aufruf ohne Dokumente ändert nichts, würde aber eine neue Version und einen Audit-Eintrag erzeugen. Beim Intake bleibt eine leere oder fehlende Liste erlaubt (Default leer).
+
+**Entscheidung 2:** `missingDocuments` wird nicht gespeichert, sondern berechnet, und ist nur bei Route `ManualReview` gefüllt:
+
+```csharp
+public IReadOnlyList<MissingDocument> MissingDocuments =>
+    Route == Route.ManualReview ? DocumentRequirements.Missing(Documents) : [];
+```
+
+Ein Request mit Route `ExpertReview` ohne Foto liefert damit `missingDocuments: []`, wie die Aufgabe verlangt. Dokumente nachreichen ist in `AwaitingDocuments`, `Open` und `InReview` erlaubt, unabhängig von der Route; in `Completed` und `Cancelled` gibt es 409.
+
+**Prüfreihenfolge am Endpunkt:** 401, 404, 428, 412, 400 (`DocumentsRequestValidator`: JSON, Einträge, leere Liste, Gesamtzahl höchstens 20), 409 (`LifecycleStateMachine.CanAddDocuments`).
