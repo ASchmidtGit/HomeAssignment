@@ -1,0 +1,38 @@
+name: intake
+
+x-intake-env: &intake-env
+  ConnectionStrings__Intake: "Server=sqlserver,1433;Database=Intake;User Id=sa;Password=${MSSQL_SA_PASSWORD:-Intake_Dev_Passw0rd!};TrustServerCertificate=True;Encrypt=True"
+
+services:
+  sqlserver:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_SA_PASSWORD: "${MSSQL_SA_PASSWORD:-Intake_Dev_Passw0rd!}"
+    ports:
+      - "1433:1433"
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P \"$$MSSQL_SA_PASSWORD\" -C -b -Q 'SELECT 1' -o /dev/null"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 10s
+
+  # One-shot: applies migrations and the demo seed, then exits (docs/decisions.md, ADR-004).
+  migrator:
+    build: .
+    image: intake-api:local
+    command: ["--migrate-and-seed"]
+    environment: *intake-env
+    depends_on:
+      sqlserver:
+        condition: service_healthy
+
+  api:
+    image: intake-api:local
+    environment: *intake-env
+    ports:
+      - "8080:8080"
+    depends_on:
+      migrator:
+        condition: service_completed_successfully
