@@ -4,14 +4,13 @@ Dec 14, 2026 · @Dude
 
 ## Ziel und Leitprinzip
 
-Wir bauen in 6 bis 8 Stunden einen mandantenfähigen Intake Service auf .NET 10 mit SQL Server, der korrekt ist, bevor er breit ist. Die Bewertung hängt an drei harten Garantien: Idempotenz unter Parallelität, Mandantentrennung und optimistische Nebenläufigkeit. Diese drei bauen wir zuerst und testen sie gegen echten SQL Server.
+Wir bauen einen mandantenfähigen Intake Service auf .NET 10 mit SQL Server, der korrekt ist, bevor er breit ist. Die Bewertung hängt an drei harten Garantien: Idempotenz unter Parallelität, Mandantentrennung und optimistische Nebenläufigkeit. Diese drei bauen wir zuerst und testen sie gegen echten SQL Server.
 
 - **Stack:** C#, ASP.NET Core (.NET 10 LTS), SQL Server 2022 in Docker, EF Core 10 mit Migrationen, NUnit + Testcontainers.
 - **Lieferung:** Git-Repo mit sauberer Commit-Historie, `docker compose up` startet API, DB, Seed und Fake-Webhook-Receiver.
 - **Interview:** Ein Request von HTTP bis DB erklären und live erweitern (neues Land, neue Routing-Regel, neuer Status). Die Architektur muss diese drei Erweiterungen billig machen.
-- **Regel für die Timebox:** Nach ca. 7 Stunden wird nicht mehr gebaut, sondern README und Kürzungen dokumentiert.
 
-## Phase 0: Architektur festlegen (ca. 45 Minuten)
+## Phase 0: Architektur festlegen
 
 Vor der ersten Zeile Code legen wir sieben Entscheidungen fest und schreiben sie als ADR-Stichpunkte in `docs/decisions.md`. Alle sieben sind Interview-Themen, die Begründung ist also Teil der Abgabe.
 
@@ -94,18 +93,18 @@ Acht Tabellen tragen alles; die Konfiguration liegt vollständig in der DB, dami
 
 ## Umsetzungsphasen
 
-Zehn Phasen in fester Reihenfolge, zusammen ca. 7,5 Stunden. Nach jeder Phase ein Commit mit sprechender Message; die Historie wird gelesen.
+Zehn Phasen in fester Reihenfolge. Nach jeder Phase ein Commit mit sprechender Message;
 
-1. **Architektur festlegen (0:45).** Die sieben Entscheidungen oben in `docs/decisions.md`, Plan und Prompts nach `docs/`.
-2. **Skelett und Infrastruktur (0:45).** Solution, `Dockerfile`, `docker-compose.yml` mit SQL Server, Migrator und API, Health-Endpoint (`/health` mit DB-Check), OpenAPI, Serilog mit JSON-Ausgabe, Correlation-ID-Middleware (`X-Correlation-Id` lesen oder erzeugen, in Log-Scope und Response). Testprojekt mit Testcontainers läuft grün mit einem Smoke-Test.
-3. **Datenmodell, Migration, Seed (0:30).** Tabellen aus dem Datenmodell, erste Migration, idempotenter Seed für Corporation A und B inkl. Keys, Länder, Override, Expert-Listen, Webhook-URLs auf den Fake Receiver.
-4. **Auth, Tenant, Problem Details (0:30).** API-Key-Middleware, `TenantContext`, Global Query Filter, zentrale Fehlerbehandlung mit Error-Codes.
-5. **Intake: Validierung und Routing (1:15).** Eigener JSON-Validator mit gesammelten Feldfehlern, `RoutingEngine` mit Unit-Tests für alle Routen und Grenzen, Endpoint mit 201, `Location` und `ETag`.
-6. **Idempotenz und Nebenläufigkeit (0:45).** Fingerprint, Unique-Index-Pfad, Duplicate-Key-Handling, Paralleltest mit 20 gleichzeitigen Requests.
-7. **Lifecycle, ETag, Audit (1:00).** `LifecycleStateMachine`, Endpunkte für Dokumente und Transitions, Prüfreihenfolge 404, 428, 412, 400, 409, History-Endpoint, Test für zwei parallele Transitions.
-8. **Lesen und Pagination (0:30).** Einzelabruf, Liste mit Filtern und Keyset-Cursor, Test mit Inserts zwischen den Seiten.
-9. **Outbox und Worker (0:45).** Event-Schreiben in den bestehenden Transaktionen, Worker mit Lease, Retry, Fairness, Fake Receiver (kleine Minimal-API im Compose, die konfigurierbar mit 500 oder Verzögerung antwortet).
-10. **README und Abschluss (0:45).** Alle Pflichtpunkte des README, Kürzungen, KI-Abschnitt, letzter Durchlauf von `docker compose up` und `dotnet test` auf sauberem Checkout.
+1. **Architektur festlegen.** Die sieben Entscheidungen oben in `docs/decisions.md`, Plan und Prompts nach `docs/`.
+2. **Skelett und Infrastruktur.** Solution, `Dockerfile`, `docker-compose.yml` mit SQL Server, Migrator und API, Health-Endpoint (`/health` mit DB-Check), OpenAPI, Serilog mit JSON-Ausgabe, Correlation-ID-Middleware (`X-Correlation-Id` lesen oder erzeugen, in Log-Scope und Response). Testprojekt mit Testcontainers läuft grün mit einem Smoke-Test.
+3. **Datenmodell, Migration, Seed.** Tabellen aus dem Datenmodell, erste Migration, idempotenter Seed für Corporation A und B inkl. Keys, Länder, Override, Expert-Listen, Webhook-URLs auf den Fake Receiver.
+4. **Auth, Tenant, Problem Details.** API-Key-Middleware, `TenantContext`, Global Query Filter, zentrale Fehlerbehandlung mit Error-Codes.
+5. **Intake: Validierung und Routing.** Eigener JSON-Validator mit gesammelten Feldfehlern, `RoutingEngine` mit Unit-Tests für alle Routen und Grenzen, Endpoint mit 201, `Location` und `ETag`.
+6. **Idempotenz und Nebenläufigkeit.** Fingerprint, Unique-Index-Pfad, Duplicate-Key-Handling, Paralleltest mit 20 gleichzeitigen Requests.
+7. **Lifecycle, ETag, Audit.** `LifecycleStateMachine`, Endpunkte für Dokumente und Transitions, Prüfreihenfolge 404, 428, 412, 400, 409, History-Endpoint, Test für zwei parallele Transitions.
+8. **Lesen und Pagination.** Einzelabruf, Liste mit Filtern und Keyset-Cursor, Test mit Inserts zwischen den Seiten.
+9. **Outbox und Worker.** Event-Schreiben in den bestehenden Transaktionen, Worker mit Lease, Retry, Fairness, Fake Receiver (kleine Minimal-API im Compose, die konfigurierbar mit 500 oder Verzögerung antwortet).
+10. **README und Abschluss.** Alle Pflichtpunkte des README, Kürzungen, KI-Abschnitt, letzter Durchlauf von `docker compose up` und `dotnet test` auf sauberem Checkout.
 
 Puffer: Phase 1 und 10 sind fix. Wenn Phase 7 länger dauert, wird in Phase 9 gekürzt (siehe Kürzungen), nie bei Idempotenz oder Tests.
 
