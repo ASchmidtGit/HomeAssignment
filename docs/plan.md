@@ -1,183 +1,187 @@
-# Umsetzungsplan: Damage Assessment Intake Service
+# Implementation plan: Damage Assessment Intake Service
 
 Dec 14, 2026 · @Dude
 
-## Ziel und Leitprinzip
+> This plan was written before the architecture discussion. Where it differs from [decisions.md](decisions.md),
+> the decisions apply (for example ETag via an integer `Version` instead of `rowversion`, ADR-006, and routing as an
+> if chain instead of `IRoutingRule`, ADR-010).
 
-Wir bauen einen mandantenfähigen Intake Service auf .NET 10 mit SQL Server, der korrekt ist, bevor er breit ist. Die Bewertung hängt an drei harten Garantien: Idempotenz unter Parallelität, Mandantentrennung und optimistische Nebenläufigkeit. Diese drei bauen wir zuerst und testen sie gegen echten SQL Server.
+## Goal and guiding principle
 
-- **Stack:** C#, ASP.NET Core (.NET 10 LTS), SQL Server 2022 in Docker, EF Core 10 mit Migrationen, NUnit + Testcontainers.
-- **Lieferung:** Git-Repo mit sauberer Commit-Historie, `docker compose up` startet API, DB, Seed und Fake-Webhook-Receiver.
-- **Interview:** Ein Request von HTTP bis DB erklären und live erweitern (neues Land, neue Routing-Regel, neuer Status). Die Architektur muss diese drei Erweiterungen billig machen.
+We build a multi-tenant intake service on .NET 10 with SQL Server that is correct before it is broad. The assessment rests on three hard guarantees: idempotency under concurrency, tenant isolation and optimistic concurrency. We build these three first and test them against a real SQL Server.
 
-## Phase 0: Architektur festlegen
+- **Stack:** C#, ASP.NET Core (.NET 10 LTS), SQL Server 2022 in Docker, EF Core 10 with migrations, NUnit + Testcontainers.
+- **Delivery:** Git repository with a clean commit history; `docker compose up` starts the API, database, seed and fake webhook receiver.
+- **Interview:** Explain one request from HTTP to the database and extend it live (new country, new routing rule, new status). The architecture has to make these three extensions cheap.
 
-Vor der ersten Zeile Code legen wir sieben Entscheidungen fest und schreiben sie als ADR-Stichpunkte in `docs/decisions.md`. Alle sieben sind Interview-Themen, die Begründung ist also Teil der Abgabe.
+## Phase 0: Settle the architecture
 
-### 1. Projektstruktur: ein API-Projekt mit Feature-Ordnern
+Before the first line of code we settle seven decisions and write them as ADR bullet points in `docs/decisions.md`. All seven are interview topics, so the reasoning is part of the submission.
 
-Keine Clean Architecture mit vier Projekten, dafür ist die Timebox zu knapp und der Gewinn klein. Stattdessen:
+### 1. Project structure: one API project with feature folders
+
+No Clean Architecture with four projects; the timebox is too tight and the gain small. Instead:
 
 ```
 src/Intake.Api/
-  Domain/          Routing, Lifecycle, Validierung, Normalisierung (pure C#, ohne EF)
-  Features/        Endpunkte pro Use Case (Intake, Documents, Transitions, Read, History)
-  Infrastructure/  DbContext, Migrationen, Seed, Outbox-Worker, Auth, ProblemDetails
-tests/Intake.Tests/  Unit-Tests für Domain, Integrationstests mit Testcontainers
-docs/              Plan, Entscheidungen, Prompts
+  Domain/          Routing, lifecycle, validation, normalisation (pure C#, no EF)
+  Features/        Endpoints per use case (Intake, Documents, Transitions, Read, History)
+  Infrastructure/  DbContext, migrations, seed, outbox worker, auth, ProblemDetails
+tests/Intake.Tests/  Unit tests for Domain, integration tests with Testcontainers
+docs/              Plan, decisions, prompts
 ```
 
-- Minimal APIs mit `MapGroup`, ein Endpunkt pro Datei. Ein Request ist so im Interview von oben nach unten lesbar.
-- Routing und Lifecycle sind pure Klassen (`RoutingEngine`, `LifecycleStateMachine`). Neue Regel oder neuer Status ist eine Änderung an genau einer Stelle plus Test.
-- Die Uhr kommt über `TimeProvider` (in .NET eingebaut), im Test `FakeTimeProvider`.
+- Minimal APIs with `MapGroup`, one endpoint per file. A request can then be read top to bottom in the interview.
+- Routing and lifecycle are pure classes (`RoutingEngine`, `LifecycleStateMachine`). A new rule or a new status is a change in exactly one place plus a test.
+- The clock comes through `TimeProvider` (built into .NET), `FakeTimeProvider` in tests.
 
-### 2. Idempotenz unter Nebenläufigkeit: Unique-Index statt Lock
+### 2. Idempotency under concurrency: unique index instead of a lock
 
-Die Datenbank ist der Schiedsrichter. Ein Unique-Index auf `(CorporationId, ExternalOrderId)` erlaubt genau eine Zeile, auch über mehrere Instanzen.
+The database is the referee. A unique index on `(CorporationId, ExternalOrderId)` allows exactly one row, even across several instances.
 
-1. Validieren. Fehler ergibt 400, noch vor jeder Idempotenzprüfung.
-2. Normalisieren und Fingerprint bilden: SHA-256 über eine kanonische Form (getrimmte ID, Betrag als `decimal` mit 2 Stellen, Dokumente als sortierte, deduplizierte Menge, `isEmergency` mit Default).
-3. Fast Path: existiert die Zeile schon, Fingerprint vergleichen und 200 oder 409 antworten.
-4. Sonst in einer Transaktion Request, erster Audit-Eintrag und Outbox-Event einfügen.
-5. Schlägt das Insert mit SQL-Fehler 2601/2627 fehl, hat ein paralleler Request gewonnen. Rollback, Zeile neu lesen, Fingerprint vergleichen, 200 oder 409.
+1. Validate. Errors give 400, before any idempotency check.
+2. Normalise and build the fingerprint: SHA-256 over a canonical form (trimmed id, amount as `decimal` with 2 places, documents as a sorted, de-duplicated set, `isEmergency` with its default).
+3. Fast path: if the row already exists, compare fingerprints and answer 200 or 409.
+4. Otherwise insert the request, the first audit entry and the outbox event in one transaction.
+5. If the insert fails with SQL error 2601/2627, a parallel request has won. Roll back, read the row again, compare fingerprints, answer 200 or 409.
 
-Der Fingerprint und die Originaldaten werden beim Anlegen gespeichert und nie geändert. So gilt der Vergleich gegen die eingereichten Daten, nicht gegen den aktuellen Zustand. Grenze der Garantie (README): sie gilt nur pro Corporation und `externalOrderId`, ein Konfigurationswechsel ändert die Route einer Wiederholung nicht, und ein Client, der nach einem Timeout mit geänderten Daten wiederholt, bekommt 409.
+The fingerprint and the original data are stored at creation and never changed. The comparison is therefore against the submitted data, not the current state. Limits of the guarantee (README): it applies only per corporation and `externalOrderId`, a configuration change does not change the route of a repeat, and a client that retries with changed data after a timeout gets 409.
 
-### 3. Outbox und Webhook-Worker
+### 3. Outbox and webhook worker
 
-Events landen im selben `SaveChanges` wie die Änderung, in der Tabelle `OutboxEvents`. Ein `BackgroundService` pro Instanz liefert sie aus.
+Events are written in the same `SaveChanges` as the change, into the table `OutboxEvents`. One `BackgroundService` per instance delivers them.
 
-- **Claimen ohne Doppelvergabe:** `UPDATE TOP (n) ... WITH (ROWLOCK, READPAST, UPDLOCK) OUTPUT inserted.*` setzt ein Lease (`LockedUntilUtc`). Zwei Worker greifen nie dieselbe Zeile; stürzt einer ab, läuft das Lease aus und das Event wird erneut zugestellt (at-least-once).
-- **Fairness zwischen Mandanten:** Pro Runde höchstens k Events pro Corporation claimen, Gruppen parallel zustellen, `HttpClient`-Timeout von 5 Sekunden. Ein langsamer Webhook blockiert nur seine eigene Gruppe.
-- **Retry:** 5 Versuche gesamt, Backoff 10 s, 30 s, 2 min, 10 min mit Jitter, danach Status `Failed`, Zeile bleibt.
-- **Kein Webhook konfiguriert:** Event wird beim Schreiben direkt `NotApplicable`.
-- **Reihenfolge:** keine harte Garantie pro Request. Der Payload trägt eine `sequence` (Version des Requests), damit Empfänger sortieren und Duplikate erkennen können. Siehe offene Entscheidungen.
+- **Claiming without double assignment:** `UPDATE TOP (n) ... WITH (ROWLOCK, READPAST, UPDLOCK) OUTPUT inserted.*` sets a lease (`LockedUntilUtc`). Two workers never take the same row; if one crashes, the lease expires and the event is delivered again (at-least-once).
+- **Fairness between tenants:** claim at most k events per corporation per round, deliver the groups in parallel, `HttpClient` timeout of 5 seconds. A slow webhook blocks only its own group.
+- **Retry:** 5 attempts in total, backoff 10 s, 30 s, 2 min, 10 min with jitter, then status `Failed`; the row stays.
+- **No webhook configured:** the event is written as `NotApplicable` straight away.
+- **Order:** no hard guarantee per request. The payload carries a `sequence` (the request's version) so receivers can sort and detect duplicates. See open decisions.
 
-### 4. Migrationen bei mehreren Instanzen
+### 4. Migrations with several instances
 
-EF-Core-Migrationen, versioniert im Repo. In `docker compose` läuft ein einmaliger `migrator`-Service (gleiches Image, Startflag `--migrate-and-seed`), die API startet per `depends_on: service_completed_successfully` erst danach. Zusätzlich nimmt EF Core ab Version 9 beim Migrieren auf SQL Server selbst einen Lock, sodass auch parallele Starts nicht kollidieren ([EF Core 9 Breaking Changes](https://learn.microsoft.com/en-us/ef/core/what-is-new/ef-core-9.0/breaking-changes)). Seed-Daten sind idempotent (Insert, falls nicht vorhanden).
+EF Core migrations, versioned in the repository. In `docker compose` a one-shot `migrator` service runs (same image, start flag `--migrate-and-seed`); the API starts only afterwards via `depends_on: service_completed_successfully`. In addition, EF Core from version 9 takes a lock on SQL Server itself while migrating, so parallel starts do not collide either ([EF Core 9 breaking changes](https://learn.microsoft.com/en-us/ef/core/what-is-new/ef-core-9.0/breaking-changes)). Seed data is idempotent (insert if not present).
 
-### 5. Pagination: Keyset-Cursor
+### 5. Pagination: keyset cursor
 
-Sortierung `CreatedAtUtc DESC, Seq DESC`, Cursor ist Base64 von `(createdAtUtc, seq)` plus Hash der Filter. Die nächste Seite fragt `WHERE (CreatedAtUtc, Seq) < (cursor)`. Neue Einträge landen immer vor dem Cursor, also wird nichts übersprungen oder doppelt geliefert, auch bei identischem Zeitstempel. Index: `(CorporationId, CreatedAtUtc DESC, Seq DESC)`. Als Tie-Breaker dient eine interne `bigint IDENTITY`-Spalte (`Seq`), die auch Clustered Key ist; die öffentliche `id` bleibt eine Guid. Eine Zeile, die nach dem Lesen einer Seite mit älterem Zeitstempel committet, erscheint auf einer späteren Seite und wird nicht übersprungen.
+Ordered by `CreatedAtUtc DESC, Seq DESC`; the cursor is base64 of `(createdAtUtc, seq)` plus a hash of the filters. The next page queries `WHERE (CreatedAtUtc, Seq) < (cursor)`. New entries always land before the cursor, so nothing is skipped or returned twice, even with identical timestamps. Index: `(CorporationId, CreatedAtUtc DESC, Seq DESC)`. The tie-breaker is an internal `bigint IDENTITY` column (`Seq`), which is also the clustered key; the public `id` stays a Guid. A row that commits with an older timestamp after a page was read appears on a later page and is not skipped.
 
-### 6. ETag und If-Match
+### 6. ETag and If-Match
 
-SQL-Server-`rowversion` als Concurrency-Token in EF, als ETag nach außen Base64 in Anführungszeichen. Ablauf je ändernder Call: 401, 404 (gefiltert nach Corporation), 428 ohne `If-Match`, 412 bei abweichendem Wert, 400, 409. Das Update läuft mit `WHERE RowVersion = @expected`; verliert ein paralleler Caller, wirft EF `DbUpdateConcurrencyException` und wir antworten 412.
+SQL Server `rowversion` as the concurrency token in EF, exposed as an ETag in base64 within quotes. Order per modifying call: 401, 404 (filtered by corporation), 428 without `If-Match`, 412 on a differing value, 400, 409. The update runs with `WHERE RowVersion = @expected`; if a parallel caller loses, EF throws `DbUpdateConcurrencyException` and we answer 412.
 
-### 7. Mandanten und Fehlerformat
+### 7. Tenancy and error format
 
-- Auth-Middleware liest `X-Api-Key`, sucht den SHA-256-Hash in `ApiKeys` und setzt einen scoped `TenantContext`. Jede Query filtert über einen EF Global Query Filter auf `CorporationId`; fremde IDs ergeben so automatisch 404.
-- Fehler als RFC 9457 Problem Details mit Erweiterung `errorCode` und bei 400 einer Liste `errors` pro Feld.
-- Kaputtes JSON und falsche Typen: Body als `JsonDocument` einlesen und selbst validieren, statt dem Model Binder zu vertrauen. So entstehen alle Feldfehler in einem 400 und im selben Format.
+- Auth middleware reads `X-Api-Key`, looks up its SHA-256 hash in `ApiKeys` and sets a scoped `TenantContext`. Every query filters on `CorporationId` through an EF global query filter; foreign ids therefore give 404 automatically.
+- Errors as RFC 9457 problem details with the extension `errorCode` and, on 400, a list `errors` per field.
+- Malformed JSON and wrong types: read the body as a `JsonDocument` and validate it ourselves instead of relying on the model binder. That way all field errors come in one 400 and in the same format.
 
-## Datenmodell
+## Data model
 
-Acht Tabellen tragen alles; die Konfiguration liegt vollständig in der DB, damit ein neues Land oder eine neue Corporation nur Daten sind.
+Eight tables carry everything; the configuration lives entirely in the database, so a new country or a new corporation is just data.
 
-| Tabelle | Wichtige Spalten | Zweck |
+| Table | Key columns | Purpose |
 | --- | --- | --- |
-| `Corporations` | Id, Name, WebhookUrl (nullable) | Mandant |
-| `ApiKeys` | KeyHash, CorporationId | Auth, mehrere Keys pro Mandant für Rotation |
-| `Countries` | Code, Currency, DefaultThreshold | Länder-Stammdaten |
-| `CorporationCountries` | CorporationId, CountryCode, ThresholdOverride (nullable) | Freigeschaltete Länder und Override |
-| `CorporationExpertDamageTypes` | CorporationId, DamageType | Always-Expert-Liste |
-| `AssessmentRequests` | Seq, Id, CorporationId, ExternalOrderId, Status, Route, RoutingReason, Documents (JSON), Originaldaten, Fingerprint, CreatedAtUtc, UpdatedAtUtc, RowVersion | Kernaggregat; Unique-Index (CorporationId, ExternalOrderId) |
-| `AuditEntries` | Id, RequestId, AtUtc, Trigger, StatusBefore/After, RouteBefore/After | Append-only Historie |
-| `OutboxEvents` | Id, CorporationId, RequestId, Type, Sequence, OccurredAtUtc, Status, Attempts, NextAttemptAtUtc, LockedUntilUtc, LastError | Webhook-Outbox |
+| `Corporations` | Id, Name, WebhookUrl (nullable) | Tenant |
+| `ApiKeys` | KeyHash, CorporationId | Auth, several keys per tenant for rotation |
+| `Countries` | Code, Currency, DefaultThreshold | Country reference data |
+| `CorporationCountries` | CorporationId, CountryCode, ThresholdOverride (nullable) | Enabled countries and override |
+| `CorporationExpertDamageTypes` | CorporationId, DamageType | Always-expert list |
+| `AssessmentRequests` | Seq, Id, CorporationId, ExternalOrderId, Status, Route, RoutingReason, Documents (JSON), original data, Fingerprint, CreatedAtUtc, UpdatedAtUtc, RowVersion | Core aggregate; unique index (CorporationId, ExternalOrderId) |
+| `AuditEntries` | Id, RequestId, AtUtc, Trigger, StatusBefore/After, RouteBefore/After | Append-only history |
+| `OutboxEvents` | Id, CorporationId, RequestId, Type, Sequence, OccurredAtUtc, Status, Attempts, NextAttemptAtUtc, LockedUntilUtc, LastError | Webhook outbox |
 
-- Dokumente als JSON-Spalte (Liste mit Duplikaten, max. 20). Eine eigene Tabelle bringt hier keinen Mehrwert.
-- `missingDocuments` wird aus Route und Dokumenten berechnet, nicht gespeichert.
-- `AuditEntries` bekommt nur Inserts. Für Production zusätzlich `DENY UPDATE, DELETE` für den App-User (README).
-- Enums als `nvarchar` gespeichert, damit DB-Daten lesbar sind und ein neuer Status keine Zahlenzuordnung braucht.
+- Documents as a JSON column (list with duplicates, max. 20). A separate table adds nothing here.
+- `missingDocuments` is computed from route and documents, not stored.
+- `AuditEntries` only receives inserts. For production, additionally `DENY UPDATE, DELETE` for the app user (README).
+- Enums stored as `nvarchar`, so database data stays readable and a new status needs no number mapping.
 
-## Umsetzungsphasen
+## Implementation phases
 
-Zehn Phasen in fester Reihenfolge. Nach jeder Phase ein Commit mit sprechender Message;
+Ten phases in a fixed order. After each phase, a commit with a descriptive message.
 
-1. **Architektur festlegen.** Die sieben Entscheidungen oben in `docs/decisions.md`, Plan und Prompts nach `docs/`.
-2. **Skelett und Infrastruktur.** Solution, `Dockerfile`, `docker-compose.yml` mit SQL Server, Migrator und API, Health-Endpoint (`/health` mit DB-Check), OpenAPI, Serilog mit JSON-Ausgabe, Correlation-ID-Middleware (`X-Correlation-Id` lesen oder erzeugen, in Log-Scope und Response). Testprojekt mit Testcontainers läuft grün mit einem Smoke-Test.
-3. **Datenmodell, Migration, Seed.** Tabellen aus dem Datenmodell, erste Migration, idempotenter Seed für Corporation A und B inkl. Keys, Länder, Override, Expert-Listen, Webhook-URLs auf den Fake Receiver.
-4. **Auth, Tenant, Problem Details.** API-Key-Middleware, `TenantContext`, Global Query Filter, zentrale Fehlerbehandlung mit Error-Codes.
-5. **Intake: Validierung und Routing.** Eigener JSON-Validator mit gesammelten Feldfehlern, `RoutingEngine` mit Unit-Tests für alle Routen und Grenzen, Endpoint mit 201, `Location` und `ETag`.
-6. **Idempotenz und Nebenläufigkeit.** Fingerprint, Unique-Index-Pfad, Duplicate-Key-Handling, Paralleltest mit 20 gleichzeitigen Requests.
-7. **Lifecycle, ETag, Audit.** `LifecycleStateMachine`, Endpunkte für Dokumente und Transitions, Prüfreihenfolge 404, 428, 412, 400, 409, History-Endpoint, Test für zwei parallele Transitions.
-8. **Lesen und Pagination.** Einzelabruf, Liste mit Filtern und Keyset-Cursor, Test mit Inserts zwischen den Seiten.
-9. **Outbox und Worker.** Event-Schreiben in den bestehenden Transaktionen, Worker mit Lease, Retry, Fairness, Fake Receiver (kleine Minimal-API im Compose, die konfigurierbar mit 500 oder Verzögerung antwortet).
-10. **README und Abschluss.** Alle Pflichtpunkte des README, Kürzungen, KI-Abschnitt, letzter Durchlauf von `docker compose up` und `dotnet test` auf sauberem Checkout.
+1. **Settle the architecture.** The seven decisions above in `docs/decisions.md`, plan and prompts in `docs/`.
+2. **Skeleton and infrastructure.** Solution, `Dockerfile`, `docker-compose.yml` with SQL Server, migrator and API, health endpoint (`/health` with database check), OpenAPI, Serilog with JSON output, correlation id middleware (read or create `X-Correlation-Id`, put it in the log scope and the response). Test project with Testcontainers runs green with a smoke test.
+3. **Data model, migration, seed.** Tables from the data model, first migration, idempotent seed for corporations A and B including keys, countries, override, expert lists, webhook URLs pointing at the fake receiver.
+4. **Auth, tenant, problem details.** API key middleware, `TenantContext`, global query filter, central error handling with error codes.
+5. **Intake: validation and routing.** Own JSON validator with collected field errors, `RoutingEngine` with unit tests for every route and boundary, endpoint with 201, `Location` and `ETag`.
+6. **Idempotency and concurrency.** Fingerprint, unique-index path, duplicate-key handling, parallel test with 20 simultaneous requests.
+7. **Lifecycle, ETag, audit.** `LifecycleStateMachine`, endpoints for documents and transitions, order of checks 404, 428, 412, 400, 409, history endpoint, test for two parallel transitions.
+8. **Reading and pagination.** Single fetch, list with filters and keyset cursor, test with inserts between pages.
+9. **Outbox and worker.** Writing events in the existing transactions, worker with lease, retry, fairness. The fake receiver was brought forward and already exists (`src/FakeWebhookReceiver`, compose service `fake-receiver`, ADR-013); only pointing the seed URLs at it is left.
+10. **README and wrap-up.** All required README points, cuts, AI section, a final run of `docker compose up` and `dotnet test` on a clean checkout.
 
-Puffer: Phase 1 und 10 sind fix. Wenn Phase 7 länger dauert, wird in Phase 9 gekürzt (siehe Kürzungen), nie bei Idempotenz oder Tests.
+Buffer: phases 1 and 10 are fixed. If phase 7 takes longer, phase 9 is cut (see cuts), never idempotency or tests.
 
-## Teststrategie
+## Test strategy
 
-Zwei Ebenen reichen: Unit-Tests für die reine Fachlogik und Integrationstests über HTTP gegen echten SQL Server. Alles läuft mit `dotnet test`.
+Two levels are enough: unit tests for the pure business logic and integration tests over HTTP against a real SQL Server. Everything runs with `dotnet test`.
 
-- **Unit (schnell, viele Fälle):** `RoutingEngine` (jede Regel, Schwellwert genau auf und knapp unter der Grenze, Override von B für DE, Always-Expert), fehlende Dokumente in allen Kombinationen, Validator (mehrere Feldfehler, `incidentDate` genau 3 Jahre zurück gültig, einen Tag davor ungültig, morgen ungültig), Fingerprint-Normalisierung, `LifecycleStateMachine` als Tabelle aller erlaubten und verbotenen Übergänge.
-- **Integration (`WebApplicationFactory` + Testcontainers MsSql):** ein Container pro Testlauf, Respawn oder eindeutige `externalOrderId` pro Test zur Isolation. `FakeTimeProvider` wird über DI injiziert.
-- **Nebenläufigkeit:** 20 identische Intakes per `Task.WhenAll`, Assertion genau ein 201, 19 mal 200, eine Zeile. Zwei Transitions mit demselben ETag, genau eine 200, eine 412.
-- **Pagination:** Seite 1 lesen, neue Requests mit gleichem Zeitstempel einfügen, restliche Seiten lesen, Menge der IDs ohne Lücken und Duplikate.
-- **Outbox:** Event existiert nach Intake in derselben Transaktion; Worker gegen einen Test-Receiver (`HttpMessageHandler`-Stub oder WireMock.Net), der erst 500 und dann 200 liefert; Uhr vorspulen, Retry prüfen.
+- **Unit (fast, many cases):** `RoutingEngine` (every rule, threshold exactly at and just below the boundary, B's override for DE, always-expert), missing documents in every combination, validator (several field errors, `incidentDate` exactly 3 years back valid, one day earlier invalid, tomorrow invalid), fingerprint normalisation, `LifecycleStateMachine` as a table of all allowed and forbidden transitions.
+- **Integration (`WebApplicationFactory` + Testcontainers MsSql):** one container per test run, Respawn or a unique `externalOrderId` per test for isolation. `FakeTimeProvider` is injected through DI.
+- **Concurrency:** 20 identical intakes via `Task.WhenAll`, asserting exactly one 201, nineteen 200s and one row. Two transitions with the same ETag: exactly one 200 and one 412.
+- **Pagination:** read page 1, insert new requests with the same timestamp, read the remaining pages, check the set of ids has no gaps and no duplicates.
+- **Outbox:** the event exists after intake in the same transaction; worker against a test receiver (`HttpMessageHandler` stub or WireMock.Net) that returns 500 first and then 200; move the clock forward, check the retry.
 
-Bewusst nicht getestet (README): Lasttests, Verhalten bei DB-Ausfall, mehrere echte Worker-Prozesse gegeneinander, Ende-zu-Ende über `docker compose`.
+Deliberately not tested (README): load tests, behaviour on database outage, several real worker processes against each other, end to end through `docker compose`.
 
-## Priorisierung und bewusste Kürzungen
+## Prioritisation and deliberate cuts
 
-Gekürzt wird von unten nach oben; alles unter „Must“ ist nicht verhandelbar.
+Cuts go from the bottom up; everything under "Must" is not negotiable.
 
-| Priorität | Umfang | Kürzbar? |
+| Priority | Scope | Can be cut? |
 | --- | --- | --- |
-| Must | Intake mit Validierung, Routing, Idempotenz inkl. Paralleltest | Nein |
-| Must | Mandantentrennung, 401/404, Problem Details mit Error-Codes, Prüfreihenfolge | Nein |
-| Must | Lifecycle, Dokumente, ETag mit 428/412, Audit-History | Nein |
-| Must | Migrationen, Seed, `docker compose up`, `dotnet test` mit echter DB | Nein |
-| Must | README mit allen Pflichtpunkten | Nein |
-| Should | Liste mit Keyset-Pagination und Filtern | Filter `createdFrom/To` zuletzt |
-| Should | Outbox in derselben Transaktion, Worker mit Retry | Backoff fest statt mit Jitter |
-| Could | Fairness pro Mandant im Worker | Ja: einfache parallele Zustellung mit Timeout, Rest im README |
-| Could | Fake Receiver als eigener Compose-Service | Ja: nur Test-Receiver, Seed-URL zeigt auf einen Dummy |
-| Could | Feinschliff (OpenAPI-Beispiele, Rate Limiting, Key-Hashing) | Ja: Keys im Klartext im Seed, Hashing als Production-Punkt |
+| Must | Intake with validation, routing, idempotency including the parallel test | No |
+| Must | Tenant isolation, 401/404, problem details with error codes, order of checks | No |
+| Must | Lifecycle, documents, ETag with 428/412, audit history | No |
+| Must | Migrations, seed, `docker compose up`, `dotnet test` with a real database | No |
+| Must | README with all required points | No |
+| Should | List with keyset pagination and filters | `createdFrom/To` filters last |
+| Should | Outbox in the same transaction, worker with retry | Fixed backoff instead of jitter |
+| Could | Fairness per tenant in the worker | Yes: simple parallel delivery with timeout, the rest in the README |
+| Could | Fake receiver as its own compose service | Done (brought forward, ADR-013) |
+| Could | Polish (OpenAPI examples, rate limiting, key hashing) | Yes: plain-text keys in the seed, hashing as a production point |
 
-Ausdrücklich weggelassen und im README begründet: Key-Verwaltung und Rotation per API, Metriken und Tracing über Logs hinaus, Dead-Letter-Replay für fehlgeschlagene Events, Signierung der Webhooks (HMAC).
+Explicitly left out and explained in the README: key management and rotation through the API, metrics and tracing beyond logs, dead-letter replay for failed events, webhook signing (HMAC).
 
-## README und Interview-Vorbereitung
+## README and interview preparation
 
-Das README entsteht während der Arbeit, nicht am Ende: jede Phase ergänzt ihren Abschnitt in Stichpunkten.
+The README grows during the work, not at the end: each phase adds its section as bullet points.
 
-**Pflichtabschnitte im README**
+**Required README sections**
 
-- [ ] Voraussetzungen (.NET SDK-Version, Docker), Build, Test, Run
-- [ ] Designentscheidungen mit verworfenen Alternativen (aus `docs/decisions.md`)
-- [ ] Idempotenz unter Nebenläufigkeit und ihre Grenzen
-- [ ] Migrationen und Start mehrerer Instanzen
-- [ ] Error-Codes, `routingReason`-Werte, Audit-Trigger-Namen als Tabellen
-- [ ] Event-Reihenfolge und Verhalten mehrerer Worker
-- [ ] Weggelassenes und Production-Themen (Key-Speicherung in Key Vault mit gehashten Keys und Rotation über zwei aktive Keys, Observability, Skalierung des Workers)
-- [ ] Teststrategie und bewusst Ungetestetes
-- [ ] KI-Nutzung inkl. eines konkreten KI-Fehlers und wie er auffiel; Plan und Prompts in `docs/`
+- [ ] Prerequisites (.NET SDK version, Docker), build, test, run
+- [ ] Design decisions with rejected alternatives (from `docs/decisions.md`)
+- [ ] Idempotency under concurrency and its limits
+- [ ] Migrations and several instances starting
+- [ ] Error codes, `routingReason` values, audit trigger names as tables
+- [ ] Event order and behaviour of several workers
+- [ ] What was left out and production topics (key storage in Key Vault with hashed keys and rotation via two active keys, observability, scaling the worker)
+- [ ] Test strategy and what is deliberately untested
+- [ ] AI usage including one concrete AI mistake and how it was noticed; plan and prompts in `docs/`
 
-**Vorschlag für Codes und Namen** (final im README)
+**Proposed codes and names** (final in the README)
 
-- `routingReason`: `Emergency`, `ThresholdExceeded`, `AlwaysExpertDamageType`, `RequiredDocumentsPresent`, `DocumentsMissing`, `DocumentsCompleted` (nach späten Dokumenten)
-- Audit-Trigger: `Created`, `DocumentsAdded`, `Start`, `Complete`, `Cancel`
-- Error-Codes: `validation_failed`, `unauthorized`, `not_found`, `idempotency_conflict`, `invalid_transition`, `precondition_required`, `precondition_failed`, `invalid_cursor`
+- `routingReason`: `Emergency`, `ThresholdExceeded`, `AlwaysExpertDamageType`, `RequiredDocumentsPresent`, `DocumentsMissing`, `DocumentsCompleted` (after late documents)
+- Audit triggers: `Created`, `DocumentsAdded`, `Start`, `Complete`, `Cancel`
+- Error codes: `validation_failed`, `unauthorized`, `not_found`, `idempotency_conflict`, `invalid_transition`, `precondition_required`, `precondition_failed`, `invalid_cursor`
 
-**Interview-Erweiterungen vorab durchspielen**
+**Rehearse the interview extensions in advance**
 
-- Neues Land: nur ein Insert in `Countries` und `CorporationCountries`, kein Code. Einmal live vorführbar.
-- Neue Routing-Regel: Regeln als geordnete Liste von `IRoutingRule` in der `RoutingEngine`, neue Regel an der richtigen Stelle einhängen plus Unit-Test.
-- Neuer Status (z. B. `OnHold`): Status-Enum, eine Zeile in der Transitionstabelle der State Machine, neuer Trigger, Test. Da Enums als String gespeichert sind, braucht es keine Migration.
-- Einen Intake-Request im Debugger von Middleware über Validator, Routing, Transaktion bis zum SQL in den Logs durchgehen.
+- New country: just an insert into `Countries` and `CorporationCountries`, no code. Can be demonstrated live once.
+- New routing rule: rules as an ordered list of `IRoutingRule` in the `RoutingEngine`; plug the new rule in at the right place plus a unit test.
+- New status (e.g. `OnHold`): status enum, one line in the state machine's transition table, new trigger, test. Since enums are stored as strings, no migration is needed.
+- Step through one intake request in the debugger from middleware through validator, routing and transaction to the SQL in the logs.
 
-## Offene Entscheidungen
+## Open decisions
 
-Die .NET-Version ist entschieden, vier Punkte stimmen wir vor Phase 2 ab; für jeden steht eine Empfehlung, mit der der Plan oben bereits rechnet.
+The .NET version is decided; we agree on four points before phase 2. Each has a recommendation that the plan above already assumes.
 
-| Thema | Empfehlung | Alternative |
+| Topic | Recommendation | Alternative |
 | --- | --- | --- |
-| .NET-Version | Entschieden: .NET 10 LTS mit EF Core 10, weil .NET 8 seit 10.11.2026 keinen Support mehr hat | .NET 8 mit EF Core 9, erfüllt die Vorgabe wörtlich |
-| Event-Reihenfolge | Keine harte Garantie, `sequence` im Payload | Strikt pro Request: Worker nimmt nur das älteste offene Event je Request, ein hängendes Event blockiert die folgenden |
-| Validierung | Eigener Validator auf `JsonDocument` | FluentValidation plus eigener Umgang mit Binder-Fehlern |
-| Migrationen | Eigener `migrator`-Service in Compose | Migration beim API-Start, abgesichert durch den EF-Lock |
-| Projektstruktur | Ein API-Projekt mit Feature-Ordnern | Getrennte Projekte für Domain, Infrastruktur, API |
+| .NET version | Decided: .NET 10 LTS with EF Core 10, because .NET 8 has been out of support since 2026-11-10 | .NET 8 with EF Core 9, meets the requirement literally |
+| Event order | No hard guarantee, `sequence` in the payload | Strict per request: the worker takes only the oldest open event per request; a stuck event blocks the following ones |
+| Validation | Own validator on `JsonDocument` | FluentValidation plus own handling of binder errors |
+| Migrations | Separate `migrator` service in compose | Migration at API start, protected by the EF lock |
+| Project structure | One API project with feature folders | Separate projects for domain, infrastructure, API |
 
-Quellen: [.NET 8 und 9 End of Support](https://devblogs.microsoft.com/dotnet/dotnet-8-9-end-of-support/), [.NET Support Policy](https://dotnet.microsoft.com/en-us/platform/support/policy/dotnet-core), [EF Core 9 Breaking Changes (Migrations-Lock)](https://learn.microsoft.com/en-us/ef/core/what-is-new/ef-core-9.0/breaking-changes).
+Sources: [.NET 8 and 9 end of support](https://devblogs.microsoft.com/dotnet/dotnet-8-9-end-of-support/), [.NET support policy](https://dotnet.microsoft.com/en-us/platform/support/policy/dotnet-core), [EF Core 9 breaking changes (migration lock)](https://learn.microsoft.com/en-us/ef/core/what-is-new/ef-core-9.0/breaking-changes).
