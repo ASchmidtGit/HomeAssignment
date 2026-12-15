@@ -1,5 +1,6 @@
 <Solution>
   <Folder Name="/src/">
+    <Project Path="src/FakeWebhookReceiver/FakeWebhookReceiver.csproj" />
     <Project Path="src/Intake.Api/Intake.Api.csproj" />
   </Folder>
   <Folder Name="/tests/">

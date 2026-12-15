@@ -38,3 +38,17 @@ services:
     depends_on:
       migrator:
         condition: service_completed_successfully
+
+  # Stand-in for the insurers' webhook endpoints (src/FakeWebhookReceiver).
+  # The demo corporations point at http://fake-receiver:8080/hooks/a and /hooks/b;
+  # /hooks/fail answers 500 and /hooks/slow outlasts the sender's timeout.
+  # Calls received so far: GET http://localhost:8081/hooks
+  fake-receiver:
+    build:
+      context: .
+      dockerfile: src/FakeWebhookReceiver/Dockerfile
+    image: fake-webhook-receiver:local
+    environment:
+      SlowDelaySeconds: "${FAKE_RECEIVER_SLOW_SECONDS:-10}"
+    ports:
+      - "8081:8080"
