@@ -1,6 +1,6 @@
 # Implementation plan: Damage Assessment Intake Service
 
-Dec 14, 2026 · @Dude
+Dec 14, 2026
 
 > This plan was written before the architecture discussion. Where it differs from [decisions.md](decisions.md),
 > the decisions apply (for example ETag via an integer `Version` instead of `rowversion`, ADR-006, and routing as an
@@ -143,34 +143,16 @@ Cuts go from the bottom up; everything under "Must" is not negotiable.
 
 Explicitly left out and explained in the README: key management and rotation through the API, metrics and tracing beyond logs, dead-letter replay for failed events, webhook signing (HMAC).
 
-## README and interview preparation
+## README
 
 The README grows during the work, not at the end: each phase adds its section as bullet points.
 
-**Required README sections**
-
-- [ ] Prerequisites (.NET SDK version, Docker), build, test, run
-- [ ] Design decisions with rejected alternatives (from `docs/decisions.md`)
-- [ ] Idempotency under concurrency and its limits
-- [ ] Migrations and several instances starting
-- [ ] Error codes, `routingReason` values, audit trigger names as tables
-- [ ] Event order and behaviour of several workers
-- [ ] What was left out and production topics (key storage in Key Vault with hashed keys and rotation via two active keys, observability, scaling the worker)
-- [ ] Test strategy and what is deliberately untested
-- [ ] AI usage including one concrete AI mistake and how it was noticed; plan and prompts in `docs/`
 
 **Proposed codes and names** (final in the README)
 
 - `routingReason`: `Emergency`, `ThresholdExceeded`, `AlwaysExpertDamageType`, `RequiredDocumentsPresent`, `DocumentsMissing`, `DocumentsCompleted` (after late documents)
 - Audit triggers: `Created`, `DocumentsAdded`, `Start`, `Complete`, `Cancel`
 - Error codes: `validation_failed`, `unauthorized`, `not_found`, `idempotency_conflict`, `invalid_transition`, `precondition_required`, `precondition_failed`, `invalid_cursor`
-
-**Rehearse the interview extensions in advance**
-
-- New country: just an insert into `Countries` and `CorporationCountries`, no code. Can be demonstrated live once.
-- New routing rule: rules as an ordered list of `IRoutingRule` in the `RoutingEngine`; plug the new rule in at the right place plus a unit test.
-- New status (e.g. `OnHold`): status enum, one line in the state machine's transition table, new trigger, test. Since enums are stored as strings, no migration is needed.
-- Step through one intake request in the debugger from middleware through validator, routing and transaction to the SQL in the logs.
 
 ## Open decisions
 

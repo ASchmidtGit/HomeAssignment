@@ -51,7 +51,6 @@ The fingerprint and the normalised original fields are stored as separate column
 **Rejected:**
 - Sending directly after the commit: events are lost on a crash.
 - A message broker: right for production, but does not solve the atomicity problem without an outbox.
-- MassTransit/Wolverine outbox: hides the mechanics this task is meant to show.
 - Strict order per request: one event in retry blocks later events for up to about 13 minutes.
 - Simply claiming the n oldest events: one tenant's backlog delays all the others.
 

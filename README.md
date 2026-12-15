@@ -63,8 +63,6 @@ Every item below is decided and written down, with alternatives and reasons, in 
 6. Reading and pagination
 7. Outbox and worker with the fake receiver
 
-Correctness-critical parts (3 to 5) come before breadth, so that if time runs out again, what exists is tested.
-
 ## Prerequisites
 
 - .NET SDK 10.0 (pinned in `global.json`, roll-forward to the latest feature band)
@@ -265,3 +263,10 @@ and need no coordination beyond the database:
   share, so other tenants are not delayed.
 - After 5 failed attempts (non-2xx, timeout or connection error) an event is marked `Failed` and kept for inspection.
   A corporation without a webhook URL gets its events written as `NotApplicable`, and they are never sent.
+
+## What AI was used and for what?
+
+I used Claude Code (Pro plan) with the Opus 5.5 model, both in the desktop application and through the VS Code extension.
+I used Claude as a software architect to discuss the problem, evaluate possible approaches, and plan the solution and overall architecture.
+It was also used to generate the Markdown (.md) files and the initial project skeleton (project setup, basic files, and the .yml configuration).
+However, I personally reviewed all generated content and files and made the necessary adjustments.
